@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Share Live Location</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-sA+e2Hq4fYkGgH+gS8s3k6f0bH2fYkP4f4v1q1kP4R0=" crossorigin=""/>
+  <style>
+    body{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial;margin:0;padding:0;background:#f7f7f8}
+    .container{max-width:900px;margin:18px auto;padding:18px;background:#fff;border-radius:10px;box-shadow:0 6px 20px rgba(10,10,10,0.06)}
+    h1{margin:0 0 12px;font-size:20px}
+    label{display:block;margin:8px 0 4px;font-weight:600}
+    input[type=text], input[type=email], button{padding:10px;border-radius:8px;border:1px solid #ddd;width:100%;box-sizing:border-box}
+    .controls{display:flex;gap:8px;margin-top:8px}
+    button.small{width:auto;padding:10px 14px}
+    #map{height:360px;border-radius:8px;margin-top:12px;border:1px solid #e6e6e6}
+    .info{margin-top:12px;background:#fbfbfd;padding:10px;border-radius:8px;font-size:14px}
+    .danger{color:#b02a37;font-weight:700}
+    .consent{display:flex;align-items:center;gap:8px}
+    .muted{color:#666;font-size:13px}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Customer — Share Live Location</h1>
+
+    <p class="muted">This page requests permission to access your device location and optionally sends live updates to the server you choose. The user must <strong>explicitly consent</strong>.</p>
+
+    <label for="name">Name (optional)</label>
+    <input id="name" type="text" placeholder="Customer name" />
+
+    <label for="contact">Contact (phone or email, optional)</label>
+    <input id="contact" type="text" placeholder="Mobile or email" />
+
+    <div style="margin-top:8px">
+      <label class="consent"><input id="consent" type="checkbox" /> I consent to share my live location for the next <input id="duration" type="number" value="10" style="width:72px;margin-left:8px;margin-right:4px" /> minutes.</label>
+      <div class="muted" style="margin-top:6px">Only enable sharing if you agree. Location will not be shared without checking the box.</div>
+    </div>
+
+    <div class="controls">
+      <button id="startBtn" class="small">Start sharing</button>
+      <button id="stopBtn" class="small" disabled>Stop</button>
+      <button id="oneTimeBtn" class="small">Send one-time location</button>
+    </div>
+
+    <div id="map"></div>
+
+    <div class="info" id="status">Status: <strong>Not sharing</strong></div>
+
+    <div style="margin-top:8px">
+      <label for="endpoint">Server endpoint (where to POST JSON)</label>
+      <input id="endpoint" type="text" placeholder="https://example.com/api/locations" value="/api/locations" />
+      <div class="muted">Server receives JSON { name, contact, lat, lng, accuracy, timestamp }. Use HTTPS in production.</div>
+    </div>
+
+    <div style="margin-top:10px;font-size:13px;color:#555">Privacy note: Do not collect or store location data without clear user consent and a lawful purpose. Keep data retention short and secure.</div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-o9N1j8gG6+g0hG0jQb7q2Z6eQ1n7D2K5r2Z6+8n0K3w=" crossorigin=""></script>
+  <script>
+    // Elements
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const oneTimeBtn = document.getElementById('oneTimeBtn');
+    const statusEl = document.getElementById('status');
+    const consentEl = document.getElementById('consent');
+    const durationEl = document.getElementById('duration');
+    const endpointEl = document.getElementById('endpoint');
+    const nameEl = document.getElementById('name');
+    const contactEl = document.getElementById('contact');
+
+    let watchId = null;
+    let stopTimeout = null;
+
+    // Setup map
+    const map = L.map('map', { center: [20.5937,78.9629], zoom: 5 });
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+
+    let marker = null;
+
+    function updateStatus(text, cls) {
+      statusEl.innerHTML = 'Status: <strong>' + text + '</strong>';
+      if (cls === 'danger') statusEl.classList.add('danger'); else statusEl.classList.remove('danger');
+    }
+
+    function sendLocation(payload) {
+      const url = endpointEl.value || '/api/locations';
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).catch(err => {
+        console.warn('Failed to send location', err);
+      });
+    }
+
+    function handlePosition(pos, oneTime=false) {
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      const accuracy = pos.coords.accuracy;
+      const ts = new Date(pos.timestamp).toISOString();
+
+      if (!marker) marker = L.marker([lat,lng]).addTo(map);
+      else marker.setLatLng([lat,lng]);
+      map.setView([lat,lng], 16);
+
+      updateStatus(`Sharing — ${lat.toFixed(6)}, ${lng.toFixed(6)} (±${Math.round(accuracy)} m) at ${ts}`);
+
+      const payload = {
+        name: nameEl.value || null,
+        contact: contactEl.value || null,
+        lat, lng, accuracy, timestamp: ts
+      };
+      sendLocation(payload);
+    }
+
+    function handleError(err) {
+      console.error('Geolocation error', err);
+      updateStatus('Error getting location: ' + (err.message || err.code), 'danger');
+      stopSharing();
+    }
+
+    function startSharing() {
+      if (!consentEl.checked) { alert('Please give consent to share location.'); return; }
+      if (!('geolocation' in navigator)) { alert('Geolocation not supported'); return; }
+
+      const options = { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 };
+      watchId = navigator.geolocation.watchPosition(pos => handlePosition(pos), err => handleError(err), options);
+
+      const mins = parseInt(durationEl.value) || 10;
+      if (stopTimeout) clearTimeout(stopTimeout);
+      stopTimeout = setTimeout(stopSharing, mins * 60 * 1000);
+
+      startBtn.disabled = true; stopBtn.disabled = false; oneTimeBtn.disabled = true;
+      updateStatus('Requesting permission...');
+    }
+
+    function stopSharing() {
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      if (stopTimeout) { clearTimeout(stopTimeout); stopTimeout = null; }
+      startBtn.disabled = false; stopBtn.disabled = true; oneTimeBtn.disabled = false;
+      updateStatus('Not sharing');
+    }
+
+    function sendOneTime() {
+      if (!consentEl.checked) { alert('Please give consent to share location.'); return; }
+      navigator.geolocation.getCurrentPosition(pos => handlePosition(pos, true), err => handleError(err), { enableHighAccuracy:true, timeout:10000 });
+    }
+
+    startBtn.addEventListener('click', startSharing);
+    stopBtn.addEventListener('click', stopSharing);
+    oneTimeBtn.addEventListener('click', sendOneTime);
+
+    window.addEventListener('beforeunload', (e) => {
+      if (watchId !== null) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+  </script>
+</body>
+</html>
